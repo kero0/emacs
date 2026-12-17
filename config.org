@@ -258,6 +258,7 @@ I want windows that start with '*' to be opened in the lower 1/3 of the frame. T
 #+end_src
 *** package.el
 #+begin_src emacs-lisp
+(defvar package-quickstart)
 (setq package-quickstart nil)
 (setq package--builtin-versions
       (seq-remove (lambda (e) (memq (car e) '(org transient editorconfig peg)))
@@ -950,7 +951,7 @@ daemon this runs when the first GUI frame is made."
 ** Theme
 #+begin_src emacs-lisp
 (use-package modus-themes
-  :ensure nil ;; Emacs 31 ships modus-themes 5.2
+  :ensure nil
   :init (require-theme 'modus-themes)
   :functions (my/set-theme-per-frame my/set-theme-all-frames)
   :custom
@@ -1248,7 +1249,55 @@ daemon this runs when the first GUI frame is made."
     (:name "Size" :inline t)
     (file-size-human-readable (buffer-size))))
 (setq switch-to-prev-buffer-skip-regexp '("^\\*.*\\*$"))
-(global-so-long-mode 1)
+#+end_src
+** Large buffers
+#+begin_src emacs-lisp
+(use-package so-long
+  :ensure nil
+  :demand t
+  :functions (my/large-buffer-p my/check-buffer-size my/copilot-buffer-ineligible-p
+              eglot--signal-textDocument/didClose eglot--managed-mode)
+  :custom
+  (so-long-action 'so-long-minor-mode)
+  (so-long-invisible-buffer-function nil)
+  (so-long-predicate (lambda ()
+                       (or (my/large-buffer-p)
+                           (so-long-statistics-excessive-p))))
+  :hook (so-long . (lambda ()
+                     (when (bound-and-true-p copilot-mode)
+                       (copilot-mode -1))
+                     (when (bound-and-true-p eglot--managed-mode)
+                       (eglot--signal-textDocument/didClose)
+                       (eglot--managed-mode -1))))
+  :config
+  (defvar my/large-buffer-threshold (* 1024 1024))
+  (defun my/large-buffer-p ()
+    (> (buffer-size) my/large-buffer-threshold))
+  (defun my/check-buffer-size ()
+    (when (and (bound-and-true-p copilot-mode)
+               (my/copilot-buffer-ineligible-p))
+      (copilot-mode -1)
+      (message "Copilot disabled: buffer is read-only, remote, or exceeds copilot-max-char"))
+    (when (and buffer-file-name
+               (not (bound-and-true-p so-long-minor-mode))
+               (not so-long-detected-p)
+               (my/large-buffer-p)
+               (or (eq so-long-target-modes t)
+                   (apply #'derived-mode-p so-long-target-modes)))
+      (so-long)))
+  (setq so-long-variable-overrides
+        (assq-delete-all 'buffer-read-only so-long-variable-overrides))
+  (dolist (mode '(corfu-mode eldoc-mode eldoc-box-hover-mode indent-bars-mode
+                 jinx-mode hl-todo-mode ligature-mode flycheck-eglot-mode))
+    (add-to-list 'so-long-minor-modes mode))
+  (append! so-long-target-modes 'text-mode 'conf-mode)
+  (append! so-long-variable-overrides
+    '(doom-modeline-continuous-word-count-modes . nil)
+    '(evil-fringe-mark-show-special . nil))
+  (add-hook 'find-file-hook #'my/check-buffer-size 90)
+  (add-hook 'after-change-major-mode-hook #'my/check-buffer-size 90)
+  (add-hook 'post-command-hook #'my/check-buffer-size -90)
+  (global-so-long-mode 1))
 #+end_src
 * Dired
 #+begin_src emacs-lisp
@@ -1686,6 +1735,8 @@ daemon this runs when the first GUI frame is made."
 #+begin_src emacs-lisp
 (use-package cape
   :unless noninteractive
+  :custom
+  (cape-dict-file (getenv "WORDLIST"))
   :config
   (require 'cape-keyword)
   (my/map-menu! "Completions" "c p"
@@ -1711,6 +1762,7 @@ daemon this runs when the first GUI frame is made."
 (use-package tempel
   :unless noninteractive
   :demand (not noninteractive)
+  :functions my/tempel-capf
   :custom
   (tempel-path
    (list (concat my/emacs-dir "templates.eld")
@@ -1719,17 +1771,11 @@ daemon this runs when the first GUI frame is made."
   :config
   (define-key tempel-map (kbd "<TAB>") #'tempel-next)
   (my/map-Code "s" '("Insert snippet" . tempel-insert))
-  ;; Setup completion at point
+  (defalias 'my/tempel-capf (cape-capf-trigger #'tempel-complete ?<))
   (defun tempel-setup-capf ()
-    ;; Add the Tempel Capf to `completion-at-point-functions'. `tempel-expand'
-    ;; only triggers on exact matches. Alternatively use `tempel-complete' if
-    ;; you want to see all matches, but then Tempel will probably trigger too
-    ;; often when you don't expect it.
-    ;; NOTE: We add `tempel-expand' *before* the main programming mode Capf,
-    ;; such that it will be tried first.
-    (setq-local completion-at-point-functions
-                (cons (cape-capf-trigger #'tempel-complete ?<)
-                      completion-at-point-functions)))
+    "Keep triggered snippet completion ahead of the language Capf."
+    (remove-hook 'completion-at-point-functions #'my/tempel-capf t)
+    (add-hook 'completion-at-point-functions #'my/tempel-capf nil t))
   (defun my/tempel-include (elt)
     (when (eq (car-safe elt) 'i)
       (if-let* ((template (alist-get (cadr elt) (tempel--templates))))
@@ -1908,6 +1954,9 @@ daemon this runs when the first GUI frame is made."
 ** Copilot
 #+begin_src emacs-lisp
 (use-package copilot
+  :functions (my/copilot-buffer-ineligible-p my/copilot-completion-ui-active-p)
+  :custom
+  (copilot-idle-delay 0.3)
   :bind (:map my/map-Toggle-map
               ("c" . copilot-mode))
   :bind (:map copilot-completion-map
@@ -1918,7 +1967,31 @@ daemon this runs when the first GUI frame is made."
               ("C-e" . 'copilot-accept-completion-by-line)
               ("<end>" . 'copilot-accept-completion-by-line)
               ("M-n" . 'copilot-next-completion)
-              ("M-p" . 'copilot-previous-completion)))
+              ("M-p" . 'copilot-previous-completion))
+  :config
+  (defun my/copilot-buffer-ineligible-p ()
+    "Whether Copilot cannot safely synchronize the whole buffer."
+    (or buffer-read-only
+        (file-remote-p (or buffer-file-name default-directory))
+        (bound-and-true-p so-long-minor-mode)
+        (and (>= copilot-max-char 0)
+             (>= (buffer-size) copilot-max-char))))
+  (defun my/copilot-completion-ui-active-p ()
+    "Whether another completion UI or snippet currently owns point."
+    (or (bound-and-true-p corfu--candidates)
+        (bound-and-true-p tempel--active)))
+  (advice-add 'copilot--mode-setup :before
+              (lambda ()
+                (when (my/copilot-buffer-ineligible-p)
+                  (setq copilot-mode nil)
+                  (user-error "Copilot requires a local, writable buffer smaller than copilot-max-char"))))
+  (setf (alist-get 'emacs-lisp-mode copilot-indentation-alist)
+        '(lisp-indent-offset lisp-body-indent)
+        (alist-get 'nix-ts-mode copilot-indentation-alist)
+        '(nix-ts-mode-indent-offset))
+  (add-to-list 'copilot-disable-predicates #'my/copilot-buffer-ineligible-p)
+  (add-to-list 'copilot-disable-predicates #'my/copilot-completion-ui-active-p)
+  (add-to-list 'copilot-disable-display-predicates #'my/copilot-completion-ui-active-p))
 #+end_src
 * Terminal
 ** EAT
@@ -2001,12 +2074,19 @@ daemon this runs when the first GUI frame is made."
    "d" '("Describe checker" . flycheck-describe-checker)
    "v" '("Verify setup" . flycheck-verify-setup))
   (global-flycheck-mode)
+  (after! eglot (global-flycheck-eglot-mode 1))
   (add-popup! "^\\*Flycheck.*\\*$" #'flycheck-error-list-mode)
   :custom
+  (flycheck-eglot-exclusive nil)
   (flycheck-indication-mode 'left-margin))
 #+end_src
-** Jinx
+** Spelling
 #+begin_src emacs-lisp
+(use-package ispell
+  :ensure nil
+  :custom
+  (ispell-alternate-dictionary (getenv "WORDLIST")))
+
 (use-package jinx
   :unless noninteractive
   :demand (not noninteractive)
@@ -2181,10 +2261,28 @@ daemon this runs when the first GUI frame is made."
 #+end_src
 * Eglot
 #+begin_src emacs-lisp
+(use-package jsonrpc
+  :ensure nil
+  :defer t
+  :functions (my/jsonrpc-live-connection-p my/jsonrpc-receive-eligible-p)
+  :config
+  (advice-add 'jsonrpc--reply :before-while
+              (defun my/jsonrpc-live-connection-p (connection &rest _)
+                (if (and (object-of-class-p connection 'jsonrpc-process-connection)
+                         (not (jsonrpc-running-p connection)))
+                    (progn
+                      (jsonrpc--debug connection "Discarding late server work after process exit")
+                      nil)
+                  t)))
+  (advice-add 'jsonrpc-connection-receive :before-while
+              (defun my/jsonrpc-receive-eligible-p (connection message)
+                (or (not (plist-get message :method))
+                    (my/jsonrpc-live-connection-p connection)))))
 (use-package eglot
   :unless noninteractive
   :ensure nil ;; included in emacs29+
   :commands (eglot eglot-ensure)
+  :functions my/eglot-buffer-eligible-p
   :init
   (setq eglot-events-buffer-config '(:size 0 :format full)) ;; don't log events
   ;; connect in the background instead of freezing for up to 3 s on each file open
@@ -2213,18 +2311,31 @@ daemon this runs when the first GUI frame is made."
     "c" '("call hierarchy" . eglot-show-call-hierarchy)
     "T" '("type hierarchy" . eglot-show-type-hierarchy)
     "h" '("inlay hints" . eglot-inlay-hints-mode))
-  (after! cape
-          (add-hook
-           'eglot-managed-mode-hook
-           (defun my/eglot-managed-mode-hook-completions ()
-             (setq-local completion-category-defaults nil)
-             (advice-add 'eglot-completion-at-point :around #'cape-wrap-buster)
-             (advice-add 'eglot-completion-at-point :around #'cape-wrap-noninterruptible)
-             (setq-local completion-at-point-functions
-                         (list (cape-capf-super
-                                #'eglot-completion-at-point
-                                #'tempel-expand
-                                #'cape-keyword)))))))
+  (defun my/eglot-buffer-eligible-p ()
+    "Keep automatic LSP work out of remote and expensive buffers."
+    (and buffer-file-name
+         (not (file-remote-p buffer-file-name))
+         (not (bound-and-true-p so-long-minor-mode))
+         (or (and so-long-detected-p (not so-long--active))
+             (not (funcall so-long-predicate)))))
+  ;; Check again when a queued connection runs or an existing server attaches.
+  (dolist (function '(eglot-ensure eglot--maybe-activate-editing-mode))
+    (advice-add function :before-while #'my/eglot-buffer-eligible-p))
+  (advice-add 'eglot--connect :before-while
+              (lambda (_modes _project _class _contact _languages &optional events-buffer)
+                ;; Reconnects reuse an events buffer and may run outside a file buffer.
+                (or events-buffer (not buffer-file-name) (my/eglot-buffer-eligible-p))))
+  ;; LSP exit takes no params; nil rejects Eglot's empty object.
+  (advice-add 'jsonrpc-notify :filter-args
+              (lambda (args)
+                (if (and (object-of-class-p (car args) 'eglot-lsp-server)
+                         (member (cadr args) '(:exit exit "exit")))
+                    (list (car args) (cadr args) :jsonrpc-omit)
+                  args)))
+  (add-hook 'eglot-managed-mode-hook
+            (defun my/eglot-managed-mode-hook-completions ()
+              (when (eglot-managed-p)
+                (tempel-setup-capf)))))
 #+end_src
 ** Eglot Tempel
 #+begin_src emacs-lisp
@@ -2235,14 +2346,6 @@ daemon this runs when the first GUI frame is made."
   ;; eglot loads (before any server is connected), not from eglot-managed-mode-hook
   :config
   (eglot-tempel-mode 1))
-#+end_src
-** Flycheck Eglot
-#+begin_src emacs-lisp
-(use-package flycheck-eglot
-  :unless noninteractive
-  :after (flycheck eglot)
-  :custom (flycheck-eglot-exclusive nil)
-  :config (global-flycheck-eglot-mode 1))
 #+end_src
 ** eldoc
 #+begin_src emacs-lisp
@@ -2260,7 +2363,9 @@ daemon this runs when the first GUI frame is made."
 (use-package eldoc-box
   :unless noninteractive
   :hook (emacs-lisp-mode . eldoc-box-hover-mode)
-  :hook (eglot-managed-mode . eldoc-box-hover-mode)
+  :hook (eglot-managed-mode . (lambda ()
+                                (eldoc-box-hover-mode
+                                 (if (eglot-managed-p) 1 -1))))
   :functions (my/eldoc-box-compact-docs my/eldoc-compact-doc my/eldoc--visible-text)
   :custom
   (eldoc-box-max-pixel-height #'my/eldoc-box-height)
@@ -2578,9 +2683,11 @@ signatures and their parameter docs), fetched now and shown in the
   :hook (kotlin-ts-mode . eglot-ensure)
   :mode "\\.kts?\\'"
   :config
+  (after! eglot
+          (setf (alist-get 'kotlin-ts-mode eglot-server-programs)
+                '("env" "JAVA_OPTS=-Xmx8g" "kotlin-language-server")))
   (add-hook 'kotlin-ts-mode-hook
             (defun my/kotlin-ts-setup ()
-              (setenv "JAVA_OPTS" "-Xmx8g")
               (setq-local
                eglot-autoshutdown t
                eglot-connect-timeout 300
@@ -2719,6 +2826,7 @@ signatures and their parameter docs), fetched now and shown in the
 (use-package mu4e
   :if my/enable/mu4e
   :ensure nil
+  :no-require t
   :functions (make-mu4e-context mu4e-message mu4e-message-field
               my/create-mu4e-context my/wrap-signature my/gmail-signature my/gatech-signature
               my/gmail-address-p)

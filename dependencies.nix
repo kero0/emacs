@@ -20,6 +20,8 @@ with pkgs;
   # spell
   enchant
   (aspellWithDicts (dicts: with dicts; [ en ]))
+  hunspellDicts.en_US
+  (scowl.override { singleWordlist = "en-us 60"; })
 
   ghostscript
 

@@ -147,9 +147,10 @@
                   package = base;
                   alwaysEnsure = true;
                   alwaysTangle = true;
-                  extraEmacsPackages = _: [
+                  extraEmacsPackages = epkgs: [
                     dependencies
                     early-default
+                    epkgs.modus-themes
                   ];
                   override = self: super: {
                     logview = super.logview.overrideAttrs { src = inputs.packages-logview; };
@@ -201,6 +202,8 @@
                           --set OSFONTDIR "${fonts}/share/fonts" \
                           --set TYPST_FONT_PATHS "${fonts}/share/fonts" \
                           --set ASPELL_CONF 'dict-dir ${dependencies}/lib/aspell' \
+                          --prefix DICPATH : "${dependencies}/share/hunspell" \
+                          --set WORDLIST "${dependencies}/share/dict/words.txt" \
                           --set ORG_REVEAL_ROOT '${inputs.packages-revealjs}'
 
                     done
